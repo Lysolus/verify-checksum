@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <title>Sprawdź plik z dysku · Verify Checksum</title>
+  <link rel="stylesheet" href="ui.css">
+</head>
+<body class="page">
+  <main>
+    <h1>Sprawdź plik z dysku</h1>
+    <p class="hint">Plik jest liczony lokalnie w przeglądarce i nigdzie nie jest wysyłany.</p>
+
+    <label id="drop" class="drop">
+      <input type="file" id="file">
+      <span id="drop-label">Upuść plik tutaj albo kliknij, aby wybrać</span>
+    </label>
+
+    <label for="expected">Oczekiwana suma (opcjonalnie)</label>
+    <input id="expected" placeholder="wklej SHA-256 / SHA-1 / SHA-384 / SHA-512" spellcheck="false" autocomplete="off">
+
+    <progress id="progress" value="0" max="1" hidden></progress>
+    <div id="result" class="result" hidden></div>
+  </main>
+  <script type="module" src="verify.js"></script>
+</body>
+</html>
