@@ -7,7 +7,7 @@
 // hashed as a stream. The re-fetched size is compared with the size on disk.
 
 import { hashStream } from './lib/hasher.js';
-import { verdict } from './lib/verify.js';
+import { verdict, verdictFromPage } from './lib/verify.js';
 import {
   algorithmFor,
   basename,
@@ -19,7 +19,7 @@ import {
 } from './lib/checksums.js';
 
 const HISTORY_LIMIT = 50;
-const DEFAULT_SETTINGS = { autoVerify: true, useSidecars: true, scanPage: true, notify: true };
+const DEFAULT_SETTINGS = { autoVerify: true, useSidecars: true, scanPage: true, notify: true, showOverlay: true };
 
 async function getSettings() {
   const { settings } = await chrome.storage.local.get('settings');
@@ -92,24 +92,134 @@ async function findInSidecars(url, names) {
   return null;
 }
 
-async function findOnReferrerPage(referrer, names) {
+async function findReferrerTab(referrer) {
   if (!referrer) return null;
   const tabs = await chrome.tabs.query({});
-  const tab = tabs.find((t) => t.url === referrer) || tabs.find((t) => t.url && t.url.split('#')[0] === referrer.split('#')[0]);
-  if (!tab) return null;
+  const noHash = (u) => (u || '').split('#')[0];
+  return tabs.find((t) => t.url === referrer) || tabs.find((t) => noHash(t.url) === noHash(referrer)) || null;
+}
+
+/**
+ * Reads the page the download came from and returns every checksum-looking
+ * string on it, marking the ones on the same line as the file's name.
+ */
+async function scanPage(tab, names) {
+  if (!tab) return [];
   try {
     const [res] = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      func: () => (document.body ? document.body.innerText.slice(0, 2_000_000) : ''),
+      func: () => {
+        const b = document.body;
+        if (!b) return { visible: '', all: '' };
+        // innerText keeps line structure; textContent also covers collapsed
+        // <details> and other hidden text where sites often put checksums.
+        return { visible: b.innerText.slice(0, 2_000_000), all: b.textContent.slice(0, 2_000_000) };
+      },
     });
+    const { visible = '', all = '' } = res?.result || {};
+    const byHash = new Map();
     for (const name of names) {
-      const hit = findHashesInText(res?.result || '', name).find((c) => c.nearFilename);
-      if (hit) return { hash: hit.hash, source: 'strona pobierania' };
+      for (const c of findHashesInText(visible, name)) {
+        const prev = byHash.get(c.hash);
+        if (!prev || (c.nearFilename && !prev.nearFilename)) byHash.set(c.hash, c);
+      }
     }
-    return null;
+    for (const c of findHashesInText(all, '')) if (!byHash.has(c.hash)) byHash.set(c.hash, c);
+    const list = [...byHash.values()];
+    list.sort((a, b) => Number(b.nearFilename) - Number(a.nearFilename));
+    return list.slice(0, 200);
   } catch {
-    return null; // e.g. chrome:// pages or the Web Store
+    return []; // e.g. chrome:// pages or the Web Store
   }
+}
+
+async function activeWebTab() {
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  return tab && /^https?:/i.test(tab.url || '') ? tab : null;
+}
+
+// --- on-page message ------------------------------------------------------
+
+async function showOnPage(tab, entry) {
+  if (!tab) return;
+  const data = {
+    status: entry.status,
+    filename: entry.filename,
+    algorithm: entry.algorithm || 'SHA-256',
+    expected: entry.expected,
+    expectedSource: entry.expectedSource,
+    actual: entry.actual || entry.sha256,
+    note: entry.note,
+  };
+  try {
+    await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: renderOverlay, args: [data] });
+  } catch {
+    /* page does not allow scripts (chrome://, Web Store); the notification is enough */
+  }
+}
+
+// Runs inside the web page. Must be self-contained.
+function renderOverlay(d) {
+  const ID = 'verify-checksum-overlay';
+  document.getElementById(ID)?.remove();
+  const host = document.createElement('div');
+  host.id = ID;
+  host.style.cssText = 'all:initial;position:fixed;top:16px;right:16px;z-index:2147483647;';
+  const root = host.attachShadow({ mode: 'closed' });
+  const colors = { match: '#1a7f37', mismatch: '#cf222e', unverified: '#0969da' };
+  const titles = {
+    match: '✓ Suma kontrolna ZGODNA',
+    mismatch: '✗ Suma kontrolna NIEZGODNA',
+    unverified: 'Nie znaleziono sumy do porównania',
+    unsupported: 'Nie można porównać sumy',
+    error: 'Nie udało się sprawdzić pliku',
+  };
+  const color = colors[d.status] || '#9a6700';
+  const style = document.createElement('style');
+  style.textContent = `
+    .box{font:13px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;color:#1f2328;background:#fff;width:460px;max-width:calc(100vw - 32px);
+      border:1px solid #d1d9e0;border-top:5px solid ${color};border-radius:10px;box-shadow:0 8px 28px rgba(0,0,0,.22);padding:12px 14px}
+    .head{display:flex;justify-content:space-between;align-items:center;gap:8px}
+    .title{font-weight:700;font-size:15px;color:${color}}
+    .x{all:unset;cursor:pointer;font-size:18px;line-height:1;color:#59636e;padding:0 4px}
+    .file{margin:2px 0 8px;color:#59636e;word-break:break-all}
+    .lbl{font-weight:600;margin-top:6px}
+    .h{font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all;background:#f6f8fa;border-radius:6px;padding:4px 6px;cursor:copy}
+    .note{margin-top:8px;color:#59636e}
+    @media (prefers-color-scheme:dark){.box{background:#151b23;color:#e6edf3;border-color:#3d444d}.h{background:#0d1117}.file,.note,.x{color:#9198a1}}`;
+  const box = document.createElement('div');
+  box.className = 'box';
+  const el = (cls, text, tag = 'div') => {
+    const e = document.createElement(tag);
+    e.className = cls;
+    e.textContent = text;
+    return e;
+  };
+  const head = el('head', '');
+  head.append(el('title', titles[d.status] || d.status));
+  const x = el('x', '×', 'button');
+  x.title = 'Zamknij';
+  x.addEventListener('click', () => host.remove());
+  head.append(x);
+  box.append(head, el('file', d.filename));
+  const hashRow = (label, value) => {
+    box.append(el('lbl', label));
+    const h = el('h', value);
+    h.title = 'Kliknij, aby skopiować';
+    h.addEventListener('click', () => navigator.clipboard?.writeText(value));
+    box.append(h);
+  };
+  if (d.expected) {
+    const label = d.expectedSource === 'strona pobierania'
+      ? `${d.algorithm} ze strony:`
+      : `Oczekiwana ${d.algorithm} (${d.expectedSource}):`;
+    hashRow(label, d.expected);
+  }
+  if (d.actual) hashRow(`${d.algorithm} pobranego pliku:`, d.actual);
+  if (d.note) box.append(el('note', d.note));
+  root.append(style, box);
+  document.documentElement.append(host);
+  if (d.status === 'match') setTimeout(() => host.remove(), 30_000);
 }
 
 // --- main flow -------------------------------------------------------------
@@ -144,11 +254,14 @@ async function verifyDownload(item, overrideExpected = null) {
     }, settings);
   }
 
+  const sourceTab = (await findReferrerTab(item.referrer)) || null;
+
   startWork();
   try {
     let expected = overrideExpected ? { hash: overrideExpected, source: 'wpisana ręcznie' } : await takePendingExpected(item);
     if (!expected && settings.useSidecars) expected = await findInSidecars(url, names);
-    if (!expected && settings.scanPage) expected = await findOnReferrerPage(item.referrer, names);
+    let pageCandidates = [];
+    if (!expected && settings.scanPage) pageCandidates = await scanPage(sourceTab, names);
     if (expected) {
       entry.expected = normalizeHash(expected.hash);
       entry.expectedSource = expected.source;
@@ -158,12 +271,23 @@ async function verifyDownload(item, overrideExpected = null) {
     const res = await fetch(url, { credentials: 'include', cache: 'force-cache', redirect: 'follow' });
     if (!res.ok || !res.body) throw new Error(`Serwer odpowiedział ${res.status} przy ponownym pobraniu`);
     const { bytes, hashes, skipped } = await hashStream(res.body, {
-      extraAlgorithm: entry.expected ? algorithmFor(entry.expected) : null,
+      extraAlgorithms: entry.expected ? [algorithmFor(entry.expected)] : pageCandidates.map((c) => c.algorithm),
       expectedSize: item.fileSize || item.totalBytes || 0,
     });
 
-    const v = verdict(hashes, entry.expected);
     const notes = [];
+    let v;
+    if (entry.expected || pageCandidates.length === 0) {
+      v = verdict(hashes, entry.expected);
+    } else {
+      v = verdictFromPage(hashes, pageCandidates);
+      if (v.expected) {
+        entry.expected = normalizeHash(v.expected);
+        entry.expectedSource = 'strona pobierania';
+      } else if (v.others > 0) {
+        notes.push(`Na stronie jest ${v.others} sum(y), ale żadna nie pasuje do tego pliku ani nie stoi przy jego nazwie.`);
+      }
+    }
     if (skipped) notes.push(skipped);
     const diskSize = item.fileSize || item.totalBytes;
     if (diskSize > 0 && diskSize !== bytes) {
@@ -176,9 +300,9 @@ async function verifyDownload(item, overrideExpected = null) {
       sha256: hashes['SHA-256'],
       bytes,
       note: notes.join(' ') || null,
-    }, settings);
+    }, settings, sourceTab);
   } catch (err) {
-    return finish(entry, { status: 'error', note: String(err?.message || err) }, settings);
+    return finish(entry, { status: 'error', note: String(err?.message || err) }, settings, sourceTab);
   } finally {
     endWork();
   }
@@ -197,12 +321,13 @@ function setBadge(text, color) {
   chrome.action.setBadgeBackgroundColor({ color });
 }
 
-async function finish(entry, patch, settings) {
+async function finish(entry, patch, settings, tab = null) {
   Object.assign(entry, patch);
   await upsertEntry(entry);
   const [text, color] = BADGE[entry.status] || ['', '#777'];
   setBadge(text, color);
   if (settings.notify) notify(entry);
+  if (settings.showOverlay) await showOnPage(tab || (await activeWebTab()), entry);
   return entry;
 }
 
@@ -215,8 +340,9 @@ function notify(entry) {
     error: 'Nie udało się sprawdzić pliku',
   };
   let message = entry.filename;
-  if (entry.status === 'match') message += `\n${entry.algorithm} z: ${entry.expectedSource}`;
-  else if (entry.status === 'mismatch') message += `\nOczekiwano (${entry.expectedSource}): ${entry.expected.slice(0, 16)}…\nJest: ${entry.actual.slice(0, 16)}…`;
+  if (entry.status === 'match' || entry.status === 'mismatch') {
+    message += `\n${entry.expectedSource}: ${entry.expected}\nplik: ${entry.actual}`;
+  }
   else if (entry.status === 'unverified') message += `\n${entry.sha256}\nBrak oczekiwanej sumy — kliknij ikonę, aby porównać.`;
   else if (entry.note) message += `\n${entry.note}`;
   chrome.notifications.create(`dl-${entry.id}`, {

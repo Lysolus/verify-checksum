@@ -16,7 +16,7 @@ async function run(file) {
   progress.value = 0;
   show('Liczenie…', 'working');
   const { hashes, skipped } = await hashStream(file.stream(), {
-    extraAlgorithm: expected ? algorithmFor(expected) : null,
+    extraAlgorithms: [expected ? algorithmFor(expected) : null],
     expectedSize: file.size,
     onProgress: (done, total) => {
       progress.value = total ? done / total : 0;

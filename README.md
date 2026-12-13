@@ -8,9 +8,9 @@ Po zakończeniu pobierania rozszerzenie liczy SHA-256 pliku i szuka oczekiwanej 
 
 1. **Suma wpisana ręcznie** w okienku rozszerzenia („Oczekiwana suma dla następnego pobrania”). Dotyczy pierwszego pobrania rozpoczętego po jej ustawieniu.
 2. **Plik z sumą obok pobranego pliku**: `plik.sha256`, `plik.sha256sum`, `plik.sha512`, a w tym samym katalogu `SHA256SUMS`, `sha256sums.txt`, `checksums.txt`. Obsługiwany jest format GNU (`<hash>  plik`) i BSD (`SHA256 (plik) = <hash>`).
-3. **Strona, z której pobrano plik**: suma w tej samej linii co nazwa pliku (np. tabela na stronie wydania).
+3. **Strona, z której pobrano plik**: rozszerzenie automatycznie zbiera wszystkie sumy ze strony (także ukryte, np. w zwiniętych sekcjach). Jeśli któraś jest równa sumie pliku, wynik to „zgodna”. Jeśli przy nazwie pliku stoi inna suma, wynik to „niezgodna”. Same niepasujące sumy w innych miejscach strony (np. dla innych plików) nie wywołują alarmu.
 
-Wynik pojawia się jako powiadomienie, znaczek na ikonie (✓ zgodna, ✗ niezgodna, # tylko policzona) oraz na liście ostatnich pobrań. Przy każdym pobraniu można też wkleić sumę później i kliknąć „Porównaj”.
+Na stronie, z której pobrano plik, wyskakuje komunikat o zgodności z obiema sumami: oczekiwaną (ze strony lub z pliku sum) i policzoną z pobranego pliku. Wynik pojawia się też jako powiadomienie, znaczek na ikonie (✓ zgodna, ✗ niezgodna, # tylko policzona) oraz na liście ostatnich pobrań. Przy każdym pobraniu można też wkleić sumę później i kliknąć „Porównaj”.
 
 Algorytm jest rozpoznawany po długości sumy: SHA-1 (40), SHA-256 (64), SHA-384 (96), SHA-512 (128). SHA-256 liczony jest strumieniowo dla plików dowolnej wielkości; SHA-1/384/512 dla plików do 1 GiB. MD5 nie jest obsługiwane.
 

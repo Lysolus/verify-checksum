@@ -10,14 +10,16 @@ export const MAX_BUFFERED = 1024 * 1024 * 1024; // 1 GiB
 /**
  * @param {ReadableStream<Uint8Array>} stream
  * @param {object} opts
- * @param {string|null} opts.extraAlgorithm  'SHA-1' | 'SHA-384' | 'SHA-512' | null
+ * @param {string[]} [opts.extraAlgorithms]  any of 'SHA-1' | 'SHA-384' | 'SHA-512' | 'MD5'
  * @param {number} [opts.expectedSize]       used for progress only
  * @param {(done:number,total:number)=>void} [opts.onProgress]
  * @returns {Promise<{bytes:number, hashes:Record<string,string>, skipped?:string}>}
  */
-export async function hashStream(stream, { extraAlgorithm = null, expectedSize = 0, onProgress } = {}) {
+export async function hashStream(stream, { extraAlgorithms = [], expectedSize = 0, onProgress } = {}) {
   const sha256 = new Sha256();
-  const wantBuffer = extraAlgorithm && extraAlgorithm !== 'SHA-256' && extraAlgorithm !== 'MD5';
+  const wanted = [...new Set(extraAlgorithms.filter(Boolean))];
+  const buffered = wanted.filter((a) => a !== 'SHA-256' && a !== 'MD5');
+  const wantBuffer = buffered.length > 0;
   let chunks = wantBuffer ? [] : null;
   let skipped;
   let bytes = 0;
@@ -30,7 +32,7 @@ export async function hashStream(stream, { extraAlgorithm = null, expectedSize =
     if (chunks) {
       if (bytes > MAX_BUFFERED) {
         chunks = null;
-        skipped = `${extraAlgorithm}: plik większy niż 1 GiB, policzono tylko SHA-256`;
+        skipped = `${buffered.join(', ')}: plik większy niż 1 GiB, policzono tylko SHA-256`;
       } else {
         chunks.push(value);
       }
@@ -45,8 +47,10 @@ export async function hashStream(stream, { extraAlgorithm = null, expectedSize =
       all.set(c, off);
       off += c.length;
     }
-    hashes[extraAlgorithm] = toHex(new Uint8Array(await crypto.subtle.digest(extraAlgorithm, all)));
+    for (const alg of buffered) {
+      hashes[alg] = toHex(new Uint8Array(await crypto.subtle.digest(alg, all)));
+    }
   }
-  if (extraAlgorithm === 'MD5') skipped = 'MD5 nie jest obsługiwane (przestarzałe), policzono SHA-256';
+  if (wanted.includes('MD5') && !skipped) skipped = 'MD5 nie jest obsługiwane (przestarzałe), policzono SHA-256';
   return { bytes, hashes, skipped };
 }

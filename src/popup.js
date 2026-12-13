@@ -22,7 +22,7 @@ async function render() {
     ? `Ustawiono ${algorithmFor(pendingExpected)}: ${pendingExpected.slice(0, 20)}… (zostanie użyta przy następnym pobraniu)`
     : '';
 
-  const defaults = { autoVerify: true, useSidecars: true, scanPage: true, notify: true };
+  const defaults = { autoVerify: true, useSidecars: true, scanPage: true, notify: true, showOverlay: true };
   for (const box of document.querySelectorAll('[data-setting]')) {
     const key = box.dataset.setting;
     box.checked = key in settings ? settings[key] : defaults[key];
