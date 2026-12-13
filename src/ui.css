@@ -80,3 +80,17 @@ progress { width: 100%; margin-top: 12px; }
 }
 .result.match { border-color: var(--ok); }
 .result.mismatch { border-color: var(--bad); }
+
+nav { font-size: 12px; color: var(--muted); }
+.pgp-line { margin-top: 4px; font-size: 12px; word-break: break-word; }
+.pgp-text { white-space: pre-wrap; }
+.pgp-line.ok { color: var(--ok); }
+.pgp-line.warn { color: var(--warn); }
+.pgp-line.bad { color: var(--bad); font-weight: 700; }
+.pgp-line .trust { margin: 4px 0 0; padding: 3px 8px; font-size: 12px; display: block; }
+.pgp-line .trust[hidden] { display: none; }
+.entry.pgp-bad { border-left-color: var(--bad); }
+table.keys { width: 100%; border-collapse: collapse; margin: 8px 0 16px; }
+table.keys td, table.keys th { text-align: left; border-bottom: 1px solid var(--border); padding: 6px 4px; vertical-align: top; }
+.fp { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+textarea { width: 100%; min-height: 140px; font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 6px; }

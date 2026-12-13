@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <title>Klucze PGP · Verify Checksum</title>
+  <link rel="stylesheet" href="ui.css">
+</head>
+<body class="page">
+  <main>
+    <h1>Zaufane klucze PGP</h1>
+    <p class="hint">Podpis jest wart tyle, ile pewność, że klucz należy do autora. Zatwierdzaj klucz dopiero po porównaniu jego odcisku z tym, który autor podaje w niezależnym miejscu, np. w dokumentacji albo na innej stronie.</p>
+
+    <table class="keys">
+      <thead><tr><th>Klucz</th><th>Strony</th><th></th></tr></thead>
+      <tbody id="keys"></tbody>
+    </table>
+    <p class="hint" id="empty">Brak zatwierdzonych kluczy.</p>
+
+    <h2>Dodaj klucz ręcznie</h2>
+    <textarea id="armored" placeholder="-----BEGIN PGP PUBLIC KEY BLOCK-----" spellcheck="false"></textarea>
+    <label for="origin">Dla strony (np. https://releases.example.org) albo * dla wszystkich</label>
+    <div class="row">
+      <input id="origin" type="text" placeholder="https://..." spellcheck="false">
+      <button id="import">Dodaj</button>
+    </div>
+    <p class="hint" id="import-result"></p>
+  </main>
+  <script type="module" src="keys.js"></script>
+</body>
+</html>

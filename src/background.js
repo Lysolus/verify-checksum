@@ -17,9 +17,19 @@ import {
   parseChecksumFile,
   sidecarUrls,
 } from './lib/checksums.js';
+import { isCleartextSigned, stripCleartext, formatFingerprint } from './lib/pgp.js';
+import {
+  checkSumsSignature,
+  findSignatureFor,
+  keyFor,
+  pgpRecord,
+  signatureIssuers,
+  trustKey,
+  verifyDetached,
+} from './pgpcheck.js';
 
 const HISTORY_LIMIT = 50;
-const DEFAULT_SETTINGS = { autoVerify: true, useSidecars: true, scanPage: true, notify: true, showOverlay: true };
+const DEFAULT_SETTINGS = { autoVerify: true, useSidecars: true, scanPage: true, notify: true, showOverlay: true, checkPgp: true };
 
 async function getSettings() {
   const { settings } = await chrome.storage.local.get('settings');
@@ -80,13 +90,13 @@ async function findInSidecars(url, names) {
   for (const candidate of sidecarUrls(url)) {
     const text = await fetchText(candidate);
     if (!text || /<html/i.test(text.slice(0, 500))) continue;
-    const entries = parseChecksumFile(text);
+    const entries = parseChecksumFile(isCleartextSigned(text) ? stripCleartext(text) : text);
     // A bare hash (no file name) only counts in a per-file sidecar like app.iso.sha256,
     // never in a directory-wide list such as SHA256SUMS.
     const perFile = /\.(sha256|sha256sum|sha512)$/i.test(candidate);
     for (const name of names) {
       const hit = findHashForFile(entries, name, { allowBare: perFile });
-      if (hit) return { hash: hit.hash, source: basename(candidate) };
+      if (hit) return { hash: hit.hash, source: basename(candidate), sumsUrl: candidate, sumsText: text };
     }
   }
   return null;
@@ -150,6 +160,21 @@ async function showOnPage(tab, entry) {
     expectedSource: entry.expectedSource,
     actual: entry.actual || entry.sha256,
     note: entry.note,
+    headline: headline(entry),
+    pgp: entry.pgp
+      ? {
+          ...entry.pgp,
+          label: PGP_LABEL[entry.pgp.status],
+          fingerprintText: formatFingerprint(entry.pgp.fingerprint),
+          host: (() => {
+            try {
+              return new URL(entry.pgp.origin).host;
+            } catch {
+              return entry.pgp.origin;
+            }
+          })(),
+        }
+      : null,
   };
   try {
     await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: renderOverlay, args: [data] });
@@ -174,7 +199,8 @@ function renderOverlay(d) {
     unsupported: 'Nie można porównać sumy',
     error: 'Nie udało się sprawdzić pliku',
   };
-  const color = colors[d.status] || '#9a6700';
+  const tone = d.headline ? d.headline.tone : d.status;
+  const color = colors[tone] || '#9a6700';
   const style = document.createElement('style');
   style.textContent = `
     .box{font:13px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;color:#1f2328;background:#fff;width:460px;max-width:calc(100vw - 32px);
@@ -186,7 +212,13 @@ function renderOverlay(d) {
     .lbl{font-weight:600;margin-top:6px}
     .h{font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all;background:#f6f8fa;border-radius:6px;padding:4px 6px;cursor:copy}
     .note{margin-top:8px;color:#59636e}
-    @media (prefers-color-scheme:dark){.box{background:#151b23;color:#e6edf3;border-color:#3d444d}.h{background:#0d1117}.file,.note,.x{color:#9198a1}}`;
+    .pgp{margin-top:10px;padding:8px;border-radius:8px;border:1px solid #d1d9e0}
+    .pgp.ok{border-color:#1a7f37}.pgp.bad{border-color:#cf222e;background:#ffebe9}.pgp.warn{border-color:#9a6700}
+    .pgp-title{font-weight:700}.pgp.ok .pgp-title{color:#1a7f37}.pgp.bad .pgp-title{color:#cf222e}.pgp.warn .pgp-title{color:#9a6700}
+    .pgp-line{margin-top:4px;color:#59636e;word-break:break-word}
+    .btn{all:unset;margin-top:8px;display:inline-block;cursor:pointer;background:#0969da;color:#fff;font-weight:600;padding:5px 10px;border-radius:6px}
+    .btn[disabled]{background:#59636e;cursor:default}
+    @media (prefers-color-scheme:dark){.box{background:#151b23;color:#e6edf3;border-color:#3d444d}.h{background:#0d1117}.file,.note,.x,.pgp-line{color:#9198a1}.pgp.bad{background:#2d1214}}`;
   const box = document.createElement('div');
   box.className = 'box';
   const el = (cls, text, tag = 'div') => {
@@ -196,7 +228,8 @@ function renderOverlay(d) {
     return e;
   };
   const head = el('head', '');
-  head.append(el('title', titles[d.status] || d.status));
+  head.append(el('title', d.headline ? d.headline.title : titles[d.status] || d.status));
+  if (d.headline && d.status !== 'unverified') box.append(el('file', titles[d.status] || ''));
   const x = el('x', '×', 'button');
   x.title = 'Zamknij';
   x.addEventListener('click', () => host.remove());
@@ -216,10 +249,40 @@ function renderOverlay(d) {
     hashRow(label, d.expected);
   }
   if (d.actual) hashRow(`${d.algorithm} pobranego pliku:`, d.actual);
+  if (d.pgp) {
+    const p = d.pgp;
+    const ok = p.status === 'trusted';
+    const bad = p.status === 'invalid' || p.status === 'key-changed';
+    const sec = el(`pgp ${ok ? 'ok' : bad ? 'bad' : 'warn'}`, '');
+    sec.append(el('pgp-title', `${ok ? '✓' : bad ? '✗' : '⚠'} PGP (${p.target}): ${p.label}`));
+    if (p.userID) sec.append(el('pgp-line', p.userID));
+    if (p.fingerprintText) sec.append(el('h', p.fingerprintText));
+    if (p.status === 'no-key' && p.keyIds?.length) sec.append(el('pgp-line', `ID klucza: ${p.keyIds.join(', ')}`));
+    if (p.status === 'untrusted' || p.status === 'key-changed') {
+      sec.append(
+        el(
+          'pgp-line',
+          p.status === 'key-changed'
+            ? 'Ten plik podpisał inny klucz niż ten, który został zatwierdzony dla tej strony. To może oznaczać podmianę pliku.'
+            : 'Porównaj odcisk klucza z tym podanym przez autora w innym, niezależnym miejscu, zanim go zatwierdzisz.',
+        ),
+      );
+      const btn = el('btn', p.status === 'key-changed' ? `Mimo to ufam temu kluczowi na ${p.host}` : `Ufam temu kluczowi na ${p.host}`, 'button');
+      btn.addEventListener('click', (ev) => {
+        if (!ev.isTrusted) return; // ignore clicks faked by the page's own scripts
+        chrome.runtime.sendMessage({ type: 'trustKey', fingerprint: p.fingerprint, origin: p.origin }).then((r) => {
+          btn.textContent = r?.ok ? 'Klucz zatwierdzony ✓' : `Błąd: ${r?.error || 'nieznany'}`;
+          btn.disabled = true;
+        });
+      });
+      sec.append(btn);
+    }
+    box.append(sec);
+  }
   if (d.note) box.append(el('note', d.note));
   root.append(style, box);
   document.documentElement.append(host);
-  if (d.status === 'match') setTimeout(() => host.remove(), 30_000);
+  if (tone === 'match' && (!d.pgp || d.pgp.status === 'trusted')) setTimeout(() => host.remove(), 30_000);
 }
 
 // --- main flow -------------------------------------------------------------
@@ -268,14 +331,56 @@ async function verifyDownload(item, overrideExpected = null) {
       await upsertEntry(entry);
     }
 
+    // PGP: a signature of the file itself (app.iso.asc/.sig) and/or of the
+    // checksum list the expected hash came from (SHA256SUMS.gpg, clear-signed).
+    const origin = pgpOrigin(item);
+    let sumsPgp = null;
+    let fileSig = null;
+    let fileKey = null;
+    if (settings.checkPgp) {
+      if (expected?.sumsUrl) sumsPgp = await checkSumsSignature(expected.sumsUrl, expected.sumsText, origin);
+      fileSig = await findSignatureFor(url);
+      if (fileSig) fileKey = await keyFor(fileSig.signature);
+    }
+
     const res = await fetch(url, { credentials: 'include', cache: 'force-cache', redirect: 'follow' });
     if (!res.ok || !res.body) throw new Error(`Serwer odpowiedział ${res.status} przy ponownym pobraniu`);
-    const { bytes, hashes, skipped } = await hashStream(res.body, {
-      extraAlgorithms: entry.expected ? [algorithmFor(entry.expected)] : pageCandidates.map((c) => c.algorithm),
-      expectedSize: item.fileSize || item.totalBytes || 0,
-    });
+    let hashBody = res.body;
+    let sigPromise = null;
+    if (fileSig && fileKey) {
+      const [a, b] = res.body.tee();
+      hashBody = a;
+      sigPromise = verifyDetached({ data: b, signature: fileSig.signature, keys: [fileKey.key] }).catch((e) => ({
+        valid: false,
+        fingerprint: null,
+        error: String(e?.message || e),
+      }));
+    }
+    const [{ bytes, hashes, skipped }, sigResult] = await Promise.all([
+      hashStream(hashBody, {
+        extraAlgorithms: entry.expected ? [algorithmFor(entry.expected)] : pageCandidates.map((c) => c.algorithm),
+        expectedSize: item.fileSize || item.totalBytes || 0,
+      }),
+      sigPromise,
+    ]);
+
+    let filePgp = null;
+    if (fileSig) {
+      filePgp = await pgpRecord({
+        result: sigResult,
+        keyInfo: fileKey,
+        origin,
+        target: 'plik',
+        sigUrl: fileSig.sigUrl,
+        ids: signatureIssuers(fileSig.signature),
+      });
+    }
 
     const notes = [];
+    if (sumsPgp && filePgp) notes.push(`Podpis ${sumsPgp.target}: ${PGP_LABEL[sumsPgp.status]}.`);
+    if (sumsPgp && (sumsPgp.status === 'invalid' || sumsPgp.status === 'key-changed')) {
+      notes.push(`Uwaga: nie można ufać sumie z ${sumsPgp.target}, bo jej podpis PGP nie przeszedł weryfikacji.`);
+    }
     let v;
     if (entry.expected || pageCandidates.length === 0) {
       v = verdict(hashes, entry.expected);
@@ -299,12 +404,30 @@ async function verifyDownload(item, overrideExpected = null) {
       actual: v.actual,
       sha256: hashes['SHA-256'],
       bytes,
+      pgp: filePgp || sumsPgp || null,
       note: notes.join(' ') || null,
     }, settings, sourceTab);
   } catch (err) {
     return finish(entry, { status: 'error', note: String(err?.message || err) }, settings, sourceTab);
   } finally {
     endWork();
+  }
+}
+
+const PGP_LABEL = {
+  trusted: 'podpis PGP poprawny, klucz zaufany',
+  untrusted: 'podpis PGP poprawny, ale klucz jeszcze niezatwierdzony',
+  'key-changed': 'podpis złożony INNYM kluczem niż zwykle dla tej strony',
+  invalid: 'podpis PGP NIEPOPRAWNY',
+  'no-key': 'nie udało się pobrać klucza do sprawdzenia podpisu',
+};
+
+// Keys are pinned per site of the download link (before CDN redirects).
+function pgpOrigin(item) {
+  try {
+    return new URL(item.url).origin;
+  } catch {
+    return '';
   }
 }
 
@@ -324,11 +447,29 @@ function setBadge(text, color) {
 async function finish(entry, patch, settings, tab = null) {
   Object.assign(entry, patch);
   await upsertEntry(entry);
-  const [text, color] = BADGE[entry.status] || ['', '#777'];
+  const h = headline(entry);
+  const [text, color] = BADGE[h ? h.tone : entry.status] || ['', '#777'];
   setBadge(text, color);
   if (settings.notify) notify(entry);
   if (settings.showOverlay) await showOnPage(tab || (await activeWebTab()), entry);
   return entry;
+}
+
+// One headline for the whole result: a bad signature beats everything, and
+// a good signature is the result when there was no checksum to compare.
+function headline(entry) {
+  const p = entry.pgp?.status;
+  if (p === 'invalid') return { tone: 'mismatch', title: '✗ Podpis PGP NIEPOPRAWNY' };
+  if (p === 'key-changed') return { tone: 'mismatch', title: '✗ Podpis PGP innym kluczem niż zwykle' };
+  if (entry.status === 'unverified' && p === 'trusted') return { tone: 'match', title: '✓ Podpis PGP poprawny' };
+  if (entry.status === 'unverified' && p === 'untrusted') {
+    return { tone: 'unsupported', title: '⚠ Podpis PGP poprawny, klucz niezatwierdzony' };
+  }
+  return null;
+}
+
+function pgpAlarm(entry) {
+  return !!entry.pgp && (entry.pgp.status === 'invalid' || entry.pgp.status === 'key-changed');
 }
 
 function notify(entry) {
@@ -343,15 +484,16 @@ function notify(entry) {
   if (entry.status === 'match' || entry.status === 'mismatch') {
     message += `\n${entry.expectedSource}: ${entry.expected}\nplik: ${entry.actual}`;
   }
-  else if (entry.status === 'unverified') message += `\n${entry.sha256}\nBrak oczekiwanej sumy — kliknij ikonę, aby porównać.`;
+  else if (entry.status === 'unverified' && !entry.pgp) message += `\n${entry.sha256}\nBrak oczekiwanej sumy — kliknij ikonę, aby porównać.`;
   else if (entry.note) message += `\n${entry.note}`;
+  if (entry.pgp) message += `\nPGP: ${PGP_LABEL[entry.pgp.status]}`;
   chrome.notifications.create(`dl-${entry.id}`, {
     type: 'basic',
     iconUrl: 'icons/icon128.png',
-    title: titles[entry.status] || 'Suma kontrolna',
+    title: headline(entry)?.title || titles[entry.status] || 'Suma kontrolna',
     message,
-    priority: entry.status === 'mismatch' ? 2 : 0,
-    requireInteraction: entry.status === 'mismatch',
+    priority: entry.status === 'mismatch' || pgpAlarm(entry) ? 2 : 0,
+    requireInteraction: entry.status === 'mismatch' || pgpAlarm(entry),
   });
 }
 
@@ -392,6 +534,24 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         actual: v.actual,
       }, await getSettings());
       sendResponse({ ok: true });
+    })();
+    return true;
+  }
+  if (msg?.type === 'trustKey') {
+    (async () => {
+      try {
+        await trustKey(msg.fingerprint, msg.origin);
+        // Refresh past results signed with that key on that site.
+        const { history = [] } = await chrome.storage.local.get('history');
+        for (const h of history) {
+          if (h.pgp && h.pgp.fingerprint === msg.fingerprint.toUpperCase() && h.pgp.origin === msg.origin && h.pgp.status === 'untrusted') {
+            await upsertEntry({ id: h.id, pgp: { ...h.pgp, status: 'trusted' } });
+          }
+        }
+        sendResponse({ ok: true });
+      } catch (e) {
+        sendResponse({ ok: false, error: String(e?.message || e) });
+      }
     })();
     return true;
   }

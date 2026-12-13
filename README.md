@@ -16,6 +16,24 @@ Algorytm jest rozpoznawany po długości sumy: SHA-1 (40), SHA-256 (64), SHA-384
 
 Strona **„Sprawdź plik z dysku”** liczy sumę dowolnego pliku wybranego z dysku lub upuszczonego na stronę. Plik nie opuszcza komputera.
 
+## Podpisy PGP
+
+Suma kontrolna z tej samej strony co plik chroni głównie przed uszkodzeniem pliku. Jeśli ktoś przejmie serwer, podmieni i plik, i sumę. Podpis PGP potwierdza, że plik wydał właściciel klucza.
+
+Rozszerzenie szuka podpisu:
+
+- samego pliku: `plik.asc`, `plik.sig`, `plik.gpg`, `plik.sign` (ASCII i binarne, także tryb tekstowy),
+- listy sum, z której wzięło oczekiwaną sumę: `SHA256SUMS.gpg` / `.asc` / `.sig` / `.sign` albo listy podpisanej w treści (`gpg --clearsign`).
+
+Klucz publiczny bierze z zatwierdzonych kluczy, a gdy go tam nie ma, z keys.openpgp.org. **Zaufanie działa per strona (TOFU):**
+
+- **✓ poprawny, klucz zaufany:** klucz został wcześniej zatwierdzony dla tej strony.
+- **⚠ poprawny, klucz niezatwierdzony:** podpis się zgadza, ale klucz jest nowy. Porównaj odcisk z tym, który autor podaje w niezależnym miejscu, i kliknij „Ufam temu kluczowi”.
+- **✗ innym kluczem niż zwykle:** dla tej strony zatwierdzono już inny klucz. To może oznaczać podmianę pliku.
+- **✗ niepoprawny:** plik albo lista sum nie zgadza się z podpisem.
+
+Klucze można też dodać ręcznie na stronie **„Klucze PGP”** (dla jednej strony albo `*` dla wszystkich). Weryfikację robi [OpenPGP.js](https://github.com/openpgpjs/openpgpjs) 6.3.3 (LGPL-3.0+), dołączony bez zmian w `src/vendor/`.
+
 ## Ograniczenie, o którym warto wiedzieć
 
 Rozszerzenia Chrome nie mogą czytać plików z dysku po ścieżce. Dlatego po pobraniu plik jest **pobierany ponownie z tego samego adresu** (z pamięci podręcznej, jeśli się da) i to ten strumień jest haszowany. Rozszerzenie porównuje rozmiar z plikiem na dysku i ostrzega, gdy się różni. Dla linków jednorazowych, `blob:` i `data:` automatyczne sprawdzenie nie zadziała; wtedy użyj strony „Sprawdź plik z dysku”.
@@ -38,4 +56,7 @@ Struktura:
 - `src/lib/sha256.js`: strumieniowy SHA-256
 - `src/lib/hasher.js`: haszowanie strumienia (SHA-256 + opcjonalnie SHA-1/384/512 przez WebCrypto)
 - `src/lib/checksums.js`: parsowanie plików z sumami, wyszukiwanie sum w tekście strony
+- `src/lib/pgp.js`: weryfikacja podpisów (odłączonych i clearsign), decyzja o zaufaniu
+- `src/pgpcheck.js`: szukanie podpisów, pobieranie kluczy, magazyn zaufanych kluczy
+- `src/keys.*`: zarządzanie zaufanymi kluczami
 - `src/popup.*`: okienko rozszerzenia; `src/verify.*`: sprawdzanie pliku z dysku
