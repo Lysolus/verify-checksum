@@ -36,8 +36,8 @@ async function fetchBytes(url, max = 256 * 1024) {
 }
 
 /** First detached signature found next to `url`, parsed. */
-export async function findSignatureFor(url) {
-  for (const sigUrl of signatureUrls(url)) {
+export async function findSignatureFor(url, extraUrls = []) {
+  for (const sigUrl of [...extraUrls, ...signatureUrls(url)]) {
     const bytes = await fetchBytes(sigUrl);
     if (!bytes) continue;
     try {

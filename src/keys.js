@@ -37,7 +37,9 @@ async function render() {
 function normalizeOrigin(v) {
   const s = v.trim();
   if (s === '*') return '*';
-  return new URL(s).origin;
+  const u = new URL(s);
+  // A project path (e.g. https://github.com/owner/repo) narrows the scope.
+  return u.origin + u.pathname.replace(/\/+$/, '');
 }
 
 $('#import').addEventListener('click', async () => {
