@@ -17,6 +17,7 @@ import {
   parseChecksumFile,
   sidecarUrls,
 } from './lib/checksums.js';
+import { parseSourceforgeListing, sourceforgeInfo, sourceforgeListingUrl } from './lib/sites.js';
 
 const HISTORY_LIMIT = 50;
 const DEFAULT_SETTINGS = { autoVerify: true, useSidecars: true, scanPage: true, notify: true, showOverlay: true };
@@ -117,20 +118,68 @@ async function scanPage(tab, names) {
       },
     });
     const { visible = '', all = '' } = res?.result || {};
-    const byHash = new Map();
-    for (const name of names) {
-      for (const c of findHashesInText(visible, name)) {
-        const prev = byHash.get(c.hash);
-        if (!prev || (c.nearFilename && !prev.nearFilename)) byHash.set(c.hash, c);
-      }
-    }
-    for (const c of findHashesInText(all, '')) if (!byHash.has(c.hash)) byHash.set(c.hash, c);
-    const list = [...byHash.values()];
-    list.sort((a, b) => Number(b.nearFilename) - Number(a.nearFilename));
-    return list.slice(0, 200);
+    return candidatesFromText(visible, all, names);
   } catch {
     return []; // e.g. chrome:// pages or the Web Store
   }
+}
+
+function candidatesFromText(visible, all, names, extra = []) {
+  const byHash = new Map();
+  const add = (c) => {
+    const prev = byHash.get(c.hash);
+    if (!prev || (c.nearFilename && !prev.nearFilename)) byHash.set(c.hash, c);
+  };
+  extra.forEach(add);
+  for (const name of names) findHashesInText(visible, name).forEach(add);
+  for (const c of findHashesInText(all, '')) if (!byHash.has(c.hash)) byHash.set(c.hash, c);
+  const list = [...byHash.values()];
+  list.sort((a, b) => Number(b.nearFilename) - Number(a.nearFilename));
+  return list.slice(0, 200);
+}
+
+// The tab often moves on once the download starts (e.g. "your download will
+// start shortly" pages), so the page is read as soon as the download is
+// created, and read again from the network if the tab is gone by the end.
+async function snapshotPage(item) {
+  const settings = await getSettings();
+  if (!settings.autoVerify || !settings.scanPage) return;
+  const tab = await findReferrerTab(item.referrer);
+  if (!tab) return;
+  const url = item.finalUrl || item.url;
+  const names = [...new Set([basename(item.filename), basename(url), basename(item.url)].filter(Boolean))];
+  const candidates = await scanPage(tab, names);
+  if (candidates.length) await chrome.storage.session.set({ [`snap-${item.id}`]: candidates });
+}
+
+const pendingSnapshots = new Map();
+
+async function takeSnapshot(id) {
+  await pendingSnapshots.get(id);
+  pendingSnapshots.delete(id);
+  const key = `snap-${id}`;
+  const { [key]: snap = [] } = await chrome.storage.session.get(key);
+  await chrome.storage.session.remove(key);
+  return snap;
+}
+
+async function scanReferrerByFetch(referrer, names) {
+  if (!referrer || !/^https?:/i.test(referrer)) return [];
+  const html = await fetchText(referrer);
+  if (!html) return [];
+  const text = html.replace(/<(br|\/p|\/div|\/li|\/tr|\/h\d)[^>]*>/gi, '\n').replace(/<[^>]+>/g, ' ');
+  return candidatesFromText(text, html, names);
+}
+
+async function findOnSourceforge(urls) {
+  for (const u of urls) {
+    const info = sourceforgeInfo(u);
+    if (!info) continue;
+    const html = await fetchText(sourceforgeListingUrl(info));
+    const [best] = parseSourceforgeListing(html, info.file);
+    if (best) return { hash: best.hash, source: 'SourceForge' };
+  }
+  return null;
 }
 
 async function activeWebTab() {
@@ -259,9 +308,14 @@ async function verifyDownload(item, overrideExpected = null) {
   startWork();
   try {
     let expected = overrideExpected ? { hash: overrideExpected, source: 'wpisana ręcznie' } : await takePendingExpected(item);
+    const snapshot = await takeSnapshot(item.id);
+    if (!expected && settings.scanPage) expected = await findOnSourceforge([item.url, url, item.referrer]);
     if (!expected && settings.useSidecars) expected = await findInSidecars(url, names);
     let pageCandidates = [];
-    if (!expected && settings.scanPage) pageCandidates = await scanPage(sourceTab, names);
+    if (!expected && settings.scanPage) {
+      pageCandidates = candidatesFromText('', '', names, [...snapshot, ...(await scanPage(sourceTab, names))]);
+      if (pageCandidates.length === 0) pageCandidates = await scanReferrerByFetch(item.referrer, names);
+    }
     if (expected) {
       entry.expected = normalizeHash(expected.hash);
       entry.expectedSource = expected.source;
@@ -354,6 +408,10 @@ function notify(entry) {
     requireInteraction: entry.status === 'mismatch',
   });
 }
+
+chrome.downloads.onCreated.addListener((item) => {
+  pendingSnapshots.set(item.id, snapshotPage(item).catch(() => {}));
+});
 
 chrome.downloads.onChanged.addListener(async (delta) => {
   if (delta.state?.current !== 'complete') return;
