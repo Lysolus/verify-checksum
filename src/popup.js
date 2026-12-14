@@ -1,4 +1,13 @@
 import { normalizeHash, algorithmFor } from './lib/checksums.js';
+import { formatFingerprint } from './lib/pgp.js';
+
+const PGP = {
+  trusted: ['✓', 'ok', 'Podpis PGP poprawny, klucz zaufany'],
+  untrusted: ['⚠', 'warn', 'Podpis PGP poprawny, klucz niezatwierdzony'],
+  'key-changed': ['✗', 'bad', 'Podpis INNYM kluczem niż zwykle dla tej strony'],
+  invalid: ['✗', 'bad', 'Podpis PGP NIEPOPRAWNY'],
+  'no-key': ['⚠', 'warn', 'Nie udało się pobrać klucza PGP'],
+};
 
 const STATUS = {
   working: ['…', 'Liczenie…'],
@@ -22,7 +31,7 @@ async function render() {
     ? `Ustawiono ${algorithmFor(pendingExpected)}: ${pendingExpected.slice(0, 20)}… (zostanie użyta przy następnym pobraniu)`
     : '';
 
-  const defaults = { autoVerify: true, useSidecars: true, scanPage: true, notify: true, showOverlay: true };
+  const defaults = { autoVerify: true, useSidecars: true, scanPage: true, notify: true, showOverlay: true, checkPgp: true };
   for (const box of document.querySelectorAll('[data-setting]')) {
     const key = box.dataset.setting;
     box.checked = key in settings ? settings[key] : defaults[key];
@@ -35,7 +44,12 @@ async function render() {
   for (const e of history) {
     const li = tpl.content.firstElementChild.cloneNode(true);
     li.classList.add(e.status);
-    const [icon, label] = STATUS[e.status] || ['', e.status];
+    let [icon, label] = STATUS[e.status] || ['', e.status];
+    if (e.status === 'unverified' && e.pgp && PGP[e.pgp.status]) {
+      let cls;
+      [icon, cls, label] = PGP[e.pgp.status];
+      li.classList.replace('unverified', { ok: 'match', warn: 'unsupported', bad: 'mismatch' }[cls]);
+    }
     li.querySelector('.status').textContent = `${icon} ${label}`;
     li.querySelector('.name').textContent = e.filename;
     li.querySelector('.name').title = e.url;
@@ -45,6 +59,27 @@ async function render() {
     if (e.status === 'mismatch') details.push(`Oczekiwano: ${e.expected}`);
     if (e.note) details.push(e.note);
     li.querySelector('.detail').textContent = details.join('\n');
+
+    const pgpLine = li.querySelector('.pgp-line');
+    if (e.pgp && PGP[e.pgp.status]) {
+      const [icon, cls, label] = PGP[e.pgp.status];
+      pgpLine.classList.add(cls);
+      const who = e.pgp.userID ? ` · ${e.pgp.userID}` : '';
+      const fp = e.pgp.fingerprint ? `\n${formatFingerprint(e.pgp.fingerprint)}` : '';
+      pgpLine.querySelector('.pgp-text').textContent = `${icon} ${label} (${e.pgp.target})${who}${fp}`;
+      if (e.pgp.status === 'untrusted' || e.pgp.status === 'key-changed') {
+        const btn = pgpLine.querySelector('.trust');
+        btn.hidden = false;
+        if (e.pgp.status === 'key-changed') btn.textContent = 'Mimo to ufam temu kluczowi';
+        btn.title = `Zapamiętaj ten klucz dla ${e.pgp.origin}. Najpierw porównaj odcisk z tym podanym przez autora.`;
+        btn.addEventListener('click', () =>
+          chrome.runtime.sendMessage({ type: 'trustKey', fingerprint: e.pgp.fingerprint, origin: e.pgp.origin }),
+        );
+      }
+    } else {
+      pgpLine.remove();
+    }
+    if (e.pgp && (e.pgp.status === 'invalid' || e.pgp.status === 'key-changed')) li.classList.add('pgp-bad');
 
     const hash = e.actual || e.sha256;
     const code = li.querySelector('.hash');

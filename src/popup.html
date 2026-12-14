@@ -8,7 +8,10 @@
 <body class="popup">
   <header>
     <h1>Sumy kontrolne</h1>
-    <a href="verify.html" target="_blank" id="open-verify">Sprawdź plik z dysku</a>
+    <nav>
+      <a href="verify.html" target="_blank">Sprawdź plik z dysku</a>
+      · <a href="keys.html" target="_blank">Klucze PGP</a>
+    </nav>
   </header>
 
   <section class="card">
@@ -31,6 +34,7 @@
     <label class="check"><input type="checkbox" data-setting="autoVerify"> Sprawdzaj każde pobranie automatycznie</label>
     <label class="check"><input type="checkbox" data-setting="useSidecars"> Szukaj plików .sha256 / SHA256SUMS obok pobranego pliku</label>
     <label class="check"><input type="checkbox" data-setting="scanPage"> Szukaj sumy na stronie, z której pobrano plik</label>
+    <label class="check"><input type="checkbox" data-setting="checkPgp"> Sprawdzaj podpisy PGP (.asc / .sig / SHA256SUMS.gpg)</label>
     <label class="check"><input type="checkbox" data-setting="showOverlay"> Pokazuj wynik na stronie, z której pobrano plik</label>
     <label class="check"><input type="checkbox" data-setting="notify"> Pokazuj powiadomienia systemowe</label>
     <button id="clear-history" class="secondary">Wyczyść historię</button>
@@ -43,6 +47,7 @@
         <span class="name"></span>
       </div>
       <div class="detail"></div>
+      <div class="pgp-line"><span class="pgp-text"></span><button class="trust secondary" hidden>Ufam temu kluczowi</button></div>
       <code class="hash"></code>
       <div class="row compare">
         <input placeholder="wklej oczekiwaną sumę, aby porównać" spellcheck="false" autocomplete="off">
