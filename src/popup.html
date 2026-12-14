@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <title>Verify Checksum</title>
+  <link rel="stylesheet" href="ui.css">
+</head>
+<body class="popup">
+  <header>
+    <h1>Sumy kontrolne</h1>
+    <a href="verify.html" target="_blank" id="open-verify">Sprawdź plik z dysku</a>
+  </header>
+
+  <section class="card">
+    <label for="pending">Oczekiwana suma dla następnego pobrania</label>
+    <div class="row">
+      <input id="pending" placeholder="wklej SHA-256 / SHA-1 / SHA-512" spellcheck="false" autocomplete="off">
+      <button id="pending-save">Ustaw</button>
+    </div>
+    <p class="hint" id="pending-state"></p>
+  </section>
+
+  <section>
+    <h2>Ostatnie pobrania</h2>
+    <ul id="history"></ul>
+    <p class="hint" id="empty">Pobierz plik, a jego suma pojawi się tutaj.</p>
+  </section>
+
+  <details class="card">
+    <summary>Ustawienia</summary>
+    <label class="check"><input type="checkbox" data-setting="autoVerify"> Sprawdzaj każde pobranie automatycznie</label>
+    <label class="check"><input type="checkbox" data-setting="useSidecars"> Szukaj plików .sha256 / SHA256SUMS obok pobranego pliku</label>
+    <label class="check"><input type="checkbox" data-setting="scanPage"> Szukaj sumy na stronie, z której pobrano plik</label>
+    <label class="check"><input type="checkbox" data-setting="showOverlay"> Pokazuj wynik na stronie, z której pobrano plik</label>
+    <label class="check"><input type="checkbox" data-setting="notify"> Pokazuj powiadomienia systemowe</label>
+    <button id="clear-history" class="secondary">Wyczyść historię</button>
+  </details>
+
+  <template id="entry-tpl">
+    <li class="entry">
+      <div class="entry-head">
+        <span class="status"></span>
+        <span class="name"></span>
+      </div>
+      <div class="detail"></div>
+      <code class="hash"></code>
+      <div class="row compare">
+        <input placeholder="wklej oczekiwaną sumę, aby porównać" spellcheck="false" autocomplete="off">
+        <button>Porównaj</button>
+      </div>
+    </li>
+  </template>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

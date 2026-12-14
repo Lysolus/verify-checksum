@@ -1,0 +1,460 @@
+// Service worker: watches finished downloads, hashes them and compares the
+// result with an expected checksum (entered by the user, found in a sidecar
+// file such as foo.iso.sha256 / SHA256SUMS, or found on the source page).
+//
+// Chrome extensions cannot read files on disk by path, so the downloaded file
+// is fetched again from its URL (from the HTTP cache when possible) and
+// hashed as a stream. The re-fetched size is compared with the size on disk.
+
+import { hashStream } from './lib/hasher.js';
+import { verdict, verdictFromPage } from './lib/verify.js';
+import {
+  algorithmFor,
+  basename,
+  findHashForFile,
+  findHashesInText,
+  normalizeHash,
+  parseChecksumFile,
+  sidecarUrls,
+} from './lib/checksums.js';
+import { parseSourceforgeListing, sourceforgeInfo, sourceforgeListingUrl } from './lib/sites.js';
+
+const HISTORY_LIMIT = 50;
+const DEFAULT_SETTINGS = { autoVerify: true, useSidecars: true, scanPage: true, notify: true, showOverlay: true };
+
+async function getSettings() {
+  const { settings } = await chrome.storage.local.get('settings');
+  return { ...DEFAULT_SETTINGS, ...(settings || {}) };
+}
+
+// --- history -------------------------------------------------------------
+
+let writeQueue = Promise.resolve();
+function upsertEntry(entry) {
+  writeQueue = writeQueue.then(async () => {
+    const { history = [] } = await chrome.storage.local.get('history');
+    const i = history.findIndex((h) => h.id === entry.id);
+    if (i >= 0) history[i] = { ...history[i], ...entry };
+    else history.unshift(entry);
+    await chrome.storage.local.set({ history: history.slice(0, HISTORY_LIMIT) });
+  });
+  return writeQueue;
+}
+
+// --- keep the service worker alive while hashing --------------------------
+
+let busy = 0;
+let keepAliveTimer = null;
+function startWork() {
+  if (busy++ === 0) keepAliveTimer = setInterval(() => chrome.runtime.getPlatformInfo(), 20_000);
+}
+function endWork() {
+  if (--busy === 0) clearInterval(keepAliveTimer);
+}
+
+// --- finding the expected checksum ---------------------------------------
+
+// The hash typed "for the next download" applies only to a download that
+// started after it was set, so it cannot be taken by one already running.
+async function takePendingExpected(item) {
+  const { pendingExpected, pendingSetAt = 0 } = await chrome.storage.local.get(['pendingExpected', 'pendingSetAt']);
+  if (!pendingExpected) return null;
+  if (Date.parse(item.startTime) < pendingSetAt) return null;
+  await chrome.storage.local.remove(['pendingExpected', 'pendingSetAt']);
+  return { hash: pendingExpected, source: 'wpisana ręcznie' };
+}
+
+async function fetchText(url) {
+  try {
+    const res = await fetch(url, { credentials: 'include', redirect: 'follow' });
+    if (!res.ok) return null;
+    const len = Number(res.headers.get('content-length') || 0);
+    if (len > 1024 * 1024) return null;
+    const text = await res.text();
+    return text.length > 1024 * 1024 ? null : text;
+  } catch {
+    return null;
+  }
+}
+
+async function findInSidecars(url, names) {
+  for (const candidate of sidecarUrls(url)) {
+    const text = await fetchText(candidate);
+    if (!text || /<html/i.test(text.slice(0, 500))) continue;
+    const entries = parseChecksumFile(text);
+    // A bare hash (no file name) only counts in a per-file sidecar like app.iso.sha256,
+    // never in a directory-wide list such as SHA256SUMS.
+    const perFile = /\.(sha256|sha256sum|sha512)$/i.test(candidate);
+    for (const name of names) {
+      const hit = findHashForFile(entries, name, { allowBare: perFile });
+      if (hit) return { hash: hit.hash, source: basename(candidate) };
+    }
+  }
+  return null;
+}
+
+async function findReferrerTab(referrer) {
+  if (!referrer) return null;
+  const tabs = await chrome.tabs.query({});
+  const noHash = (u) => (u || '').split('#')[0];
+  return tabs.find((t) => t.url === referrer) || tabs.find((t) => noHash(t.url) === noHash(referrer)) || null;
+}
+
+/**
+ * Reads the page the download came from and returns every checksum-looking
+ * string on it, marking the ones on the same line as the file's name.
+ */
+async function scanPage(tab, names) {
+  if (!tab) return [];
+  try {
+    const [res] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => {
+        const b = document.body;
+        if (!b) return { visible: '', all: '' };
+        // innerText keeps line structure; textContent also covers collapsed
+        // <details> and other hidden text where sites often put checksums.
+        return { visible: b.innerText.slice(0, 2_000_000), all: b.textContent.slice(0, 2_000_000) };
+      },
+    });
+    const { visible = '', all = '' } = res?.result || {};
+    return candidatesFromText(visible, all, names);
+  } catch {
+    return []; // e.g. chrome:// pages or the Web Store
+  }
+}
+
+function candidatesFromText(visible, all, names, extra = []) {
+  const byHash = new Map();
+  const add = (c) => {
+    const prev = byHash.get(c.hash);
+    if (!prev || (c.nearFilename && !prev.nearFilename)) byHash.set(c.hash, c);
+  };
+  extra.forEach(add);
+  for (const name of names) findHashesInText(visible, name).forEach(add);
+  for (const c of findHashesInText(all, '')) if (!byHash.has(c.hash)) byHash.set(c.hash, c);
+  const list = [...byHash.values()];
+  list.sort((a, b) => Number(b.nearFilename) - Number(a.nearFilename));
+  return list.slice(0, 200);
+}
+
+// The tab often moves on once the download starts (e.g. "your download will
+// start shortly" pages), so the page is read as soon as the download is
+// created, and read again from the network if the tab is gone by the end.
+async function snapshotPage(item) {
+  const settings = await getSettings();
+  if (!settings.autoVerify || !settings.scanPage) return;
+  const tab = await findReferrerTab(item.referrer);
+  if (!tab) return;
+  const url = item.finalUrl || item.url;
+  const names = [...new Set([basename(item.filename), basename(url), basename(item.url)].filter(Boolean))];
+  const candidates = await scanPage(tab, names);
+  if (candidates.length) await chrome.storage.session.set({ [`snap-${item.id}`]: candidates });
+}
+
+const pendingSnapshots = new Map();
+
+async function takeSnapshot(id) {
+  await pendingSnapshots.get(id);
+  pendingSnapshots.delete(id);
+  const key = `snap-${id}`;
+  const { [key]: snap = [] } = await chrome.storage.session.get(key);
+  await chrome.storage.session.remove(key);
+  return snap;
+}
+
+async function scanReferrerByFetch(referrer, names) {
+  if (!referrer || !/^https?:/i.test(referrer)) return [];
+  const html = await fetchText(referrer);
+  if (!html) return [];
+  const text = html.replace(/<(br|\/p|\/div|\/li|\/tr|\/h\d)[^>]*>/gi, '\n').replace(/<[^>]+>/g, ' ');
+  return candidatesFromText(text, html, names);
+}
+
+async function findOnSourceforge(urls) {
+  for (const u of urls) {
+    const info = sourceforgeInfo(u);
+    if (!info) continue;
+    const html = await fetchText(sourceforgeListingUrl(info));
+    const [best] = parseSourceforgeListing(html, info.file);
+    if (best) return { hash: best.hash, source: 'SourceForge' };
+  }
+  return null;
+}
+
+async function activeWebTab() {
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  return tab && /^https?:/i.test(tab.url || '') ? tab : null;
+}
+
+// --- on-page message ------------------------------------------------------
+
+async function showOnPage(tab, entry) {
+  if (!tab) return;
+  const data = {
+    status: entry.status,
+    filename: entry.filename,
+    algorithm: entry.algorithm || 'SHA-256',
+    expected: entry.expected,
+    expectedSource: entry.expectedSource,
+    actual: entry.actual || entry.sha256,
+    note: entry.note,
+  };
+  try {
+    await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: renderOverlay, args: [data] });
+  } catch {
+    /* page does not allow scripts (chrome://, Web Store); the notification is enough */
+  }
+}
+
+// Runs inside the web page. Must be self-contained.
+function renderOverlay(d) {
+  const ID = 'verify-checksum-overlay';
+  document.getElementById(ID)?.remove();
+  const host = document.createElement('div');
+  host.id = ID;
+  host.style.cssText = 'all:initial;position:fixed;top:16px;right:16px;z-index:2147483647;';
+  const root = host.attachShadow({ mode: 'closed' });
+  const colors = { match: '#1a7f37', mismatch: '#cf222e', unverified: '#0969da' };
+  const titles = {
+    match: '✓ Suma kontrolna ZGODNA',
+    mismatch: '✗ Suma kontrolna NIEZGODNA',
+    unverified: 'Nie znaleziono sumy do porównania',
+    unsupported: 'Nie można porównać sumy',
+    error: 'Nie udało się sprawdzić pliku',
+  };
+  const color = colors[d.status] || '#9a6700';
+  const style = document.createElement('style');
+  style.textContent = `
+    .box{font:13px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;color:#1f2328;background:#fff;width:460px;max-width:calc(100vw - 32px);
+      border:1px solid #d1d9e0;border-top:5px solid ${color};border-radius:10px;box-shadow:0 8px 28px rgba(0,0,0,.22);padding:12px 14px}
+    .head{display:flex;justify-content:space-between;align-items:center;gap:8px}
+    .title{font-weight:700;font-size:15px;color:${color}}
+    .x{all:unset;cursor:pointer;font-size:18px;line-height:1;color:#59636e;padding:0 4px}
+    .file{margin:2px 0 8px;color:#59636e;word-break:break-all}
+    .lbl{font-weight:600;margin-top:6px}
+    .h{font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all;background:#f6f8fa;border-radius:6px;padding:4px 6px;cursor:copy}
+    .note{margin-top:8px;color:#59636e}
+    @media (prefers-color-scheme:dark){.box{background:#151b23;color:#e6edf3;border-color:#3d444d}.h{background:#0d1117}.file,.note,.x{color:#9198a1}}`;
+  const box = document.createElement('div');
+  box.className = 'box';
+  const el = (cls, text, tag = 'div') => {
+    const e = document.createElement(tag);
+    e.className = cls;
+    e.textContent = text;
+    return e;
+  };
+  const head = el('head', '');
+  head.append(el('title', titles[d.status] || d.status));
+  const x = el('x', '×', 'button');
+  x.title = 'Zamknij';
+  x.addEventListener('click', () => host.remove());
+  head.append(x);
+  box.append(head, el('file', d.filename));
+  const hashRow = (label, value) => {
+    box.append(el('lbl', label));
+    const h = el('h', value);
+    h.title = 'Kliknij, aby skopiować';
+    h.addEventListener('click', () => navigator.clipboard?.writeText(value));
+    box.append(h);
+  };
+  if (d.expected) {
+    const label = d.expectedSource === 'strona pobierania'
+      ? `${d.algorithm} ze strony:`
+      : `Oczekiwana ${d.algorithm} (${d.expectedSource}):`;
+    hashRow(label, d.expected);
+  }
+  if (d.actual) hashRow(`${d.algorithm} pobranego pliku:`, d.actual);
+  if (d.note) box.append(el('note', d.note));
+  root.append(style, box);
+  document.documentElement.append(host);
+  if (d.status === 'match') setTimeout(() => host.remove(), 30_000);
+}
+
+// --- main flow -------------------------------------------------------------
+
+async function verifyDownload(item, overrideExpected = null) {
+  const settings = await getSettings();
+  const url = item.finalUrl || item.url;
+  const filename = basename(item.filename) || basename(url);
+  // Chrome may save "app (1).iso" or use a Content-Disposition name, so look
+  // the expected hash up under the name on disk and under the URL's name.
+  const names = [...new Set([filename, basename(url), basename(item.url)].filter(Boolean))];
+  const entry = {
+    id: item.id,
+    filename,
+    url,
+    time: Date.now(),
+    status: 'working',
+    algorithm: null,
+    expected: null,
+    expectedSource: null,
+    actual: null,
+    sha256: null,
+    note: null,
+  };
+  await upsertEntry(entry);
+  setBadge('…', '#777');
+
+  if (!/^https?:/i.test(url)) {
+    return finish(entry, {
+      status: 'error',
+      note: 'Pliku z tego adresu (blob/data) nie da się pobrać ponownie. Sprawdź go ręcznie w oknie „Sprawdź plik z dysku”.',
+    }, settings);
+  }
+
+  const sourceTab = (await findReferrerTab(item.referrer)) || null;
+
+  startWork();
+  try {
+    let expected = overrideExpected ? { hash: overrideExpected, source: 'wpisana ręcznie' } : await takePendingExpected(item);
+    const snapshot = await takeSnapshot(item.id);
+    if (!expected && settings.scanPage) expected = await findOnSourceforge([item.url, url, item.referrer]);
+    if (!expected && settings.useSidecars) expected = await findInSidecars(url, names);
+    let pageCandidates = [];
+    if (!expected && settings.scanPage) {
+      pageCandidates = candidatesFromText('', '', names, [...snapshot, ...(await scanPage(sourceTab, names))]);
+      if (pageCandidates.length === 0) pageCandidates = await scanReferrerByFetch(item.referrer, names);
+    }
+    if (expected) {
+      entry.expected = normalizeHash(expected.hash);
+      entry.expectedSource = expected.source;
+      await upsertEntry(entry);
+    }
+
+    const res = await fetch(url, { credentials: 'include', cache: 'force-cache', redirect: 'follow' });
+    if (!res.ok || !res.body) throw new Error(`Serwer odpowiedział ${res.status} przy ponownym pobraniu`);
+    const { bytes, hashes, skipped } = await hashStream(res.body, {
+      extraAlgorithms: entry.expected ? [algorithmFor(entry.expected)] : pageCandidates.map((c) => c.algorithm),
+      expectedSize: item.fileSize || item.totalBytes || 0,
+    });
+
+    const notes = [];
+    let v;
+    if (entry.expected || pageCandidates.length === 0) {
+      v = verdict(hashes, entry.expected);
+    } else {
+      v = verdictFromPage(hashes, pageCandidates);
+      if (v.expected) {
+        entry.expected = normalizeHash(v.expected);
+        entry.expectedSource = 'strona pobierania';
+      } else if (v.others > 0) {
+        notes.push(`Na stronie jest ${v.others} sum(y), ale żadna nie pasuje do tego pliku ani nie stoi przy jego nazwie.`);
+      }
+    }
+    if (skipped) notes.push(skipped);
+    const diskSize = item.fileSize || item.totalBytes;
+    if (diskSize > 0 && diskSize !== bytes) {
+      notes.push(`Uwaga: ponownie pobrano ${bytes} B, a na dysku jest ${diskSize} B. Plik na dysku może różnić się od sprawdzonego; sprawdź go ręcznie.`);
+    }
+    return finish(entry, {
+      status: v.status,
+      algorithm: v.algorithm,
+      actual: v.actual,
+      sha256: hashes['SHA-256'],
+      bytes,
+      note: notes.join(' ') || null,
+    }, settings, sourceTab);
+  } catch (err) {
+    return finish(entry, { status: 'error', note: String(err?.message || err) }, settings, sourceTab);
+  } finally {
+    endWork();
+  }
+}
+
+const BADGE = {
+  match: ['✓', '#1a7f37'],
+  mismatch: ['✗', '#cf222e'],
+  unverified: ['#', '#0969da'],
+  unsupported: ['?', '#9a6700'],
+  error: ['!', '#9a6700'],
+};
+
+function setBadge(text, color) {
+  chrome.action.setBadgeText({ text });
+  chrome.action.setBadgeBackgroundColor({ color });
+}
+
+async function finish(entry, patch, settings, tab = null) {
+  Object.assign(entry, patch);
+  await upsertEntry(entry);
+  const [text, color] = BADGE[entry.status] || ['', '#777'];
+  setBadge(text, color);
+  if (settings.notify) notify(entry);
+  if (settings.showOverlay) await showOnPage(tab || (await activeWebTab()), entry);
+  return entry;
+}
+
+function notify(entry) {
+  const titles = {
+    match: 'Suma kontrolna zgodna ✓',
+    mismatch: 'SUMA KONTROLNA NIEZGODNA ✗',
+    unverified: 'Policzono SHA-256',
+    unsupported: 'Nie można porównać sumy',
+    error: 'Nie udało się sprawdzić pliku',
+  };
+  let message = entry.filename;
+  if (entry.status === 'match' || entry.status === 'mismatch') {
+    message += `\n${entry.expectedSource}: ${entry.expected}\nplik: ${entry.actual}`;
+  }
+  else if (entry.status === 'unverified') message += `\n${entry.sha256}\nBrak oczekiwanej sumy — kliknij ikonę, aby porównać.`;
+  else if (entry.note) message += `\n${entry.note}`;
+  chrome.notifications.create(`dl-${entry.id}`, {
+    type: 'basic',
+    iconUrl: 'icons/icon128.png',
+    title: titles[entry.status] || 'Suma kontrolna',
+    message,
+    priority: entry.status === 'mismatch' ? 2 : 0,
+    requireInteraction: entry.status === 'mismatch',
+  });
+}
+
+chrome.downloads.onCreated.addListener((item) => {
+  pendingSnapshots.set(item.id, snapshotPage(item).catch(() => {}));
+});
+
+chrome.downloads.onChanged.addListener(async (delta) => {
+  if (delta.state?.current !== 'complete') return;
+  const settings = await getSettings();
+  if (!settings.autoVerify) return;
+  const [item] = await chrome.downloads.search({ id: delta.id });
+  if (item) verifyDownload(item);
+});
+
+chrome.notifications.onClicked.addListener(() => {
+  chrome.action.openPopup?.().catch(() => {});
+});
+
+// Messages from the popup.
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type === 'reverify') {
+    chrome.downloads.search({ id: msg.id }).then(([item]) => {
+      if (!item) return sendResponse({ ok: false, error: 'Pobranie nie istnieje już w historii Chrome' });
+      verifyDownload(item, msg.expected || null).then(() => sendResponse({ ok: true }));
+    });
+    return true;
+  }
+  if (msg?.type === 'compare') {
+    // Compare a pasted SHA-256 with an already computed hash, without re-fetching.
+    (async () => {
+      const { history = [] } = await chrome.storage.local.get('history');
+      const entry = history.find((h) => h.id === msg.id);
+      if (!entry?.sha256) return sendResponse({ ok: false });
+      const v = verdict({ 'SHA-256': entry.sha256 }, msg.expected);
+      if (v.status === 'unsupported') return sendResponse({ ok: false, needsRefetch: true });
+      await finish(entry, {
+        expected: normalizeHash(msg.expected),
+        expectedSource: 'wpisana ręcznie',
+        status: v.status,
+        algorithm: v.algorithm,
+        actual: v.actual,
+      }, await getSettings());
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+  if (msg?.type === 'clearBadge') {
+    chrome.action.setBadgeText({ text: '' });
+  }
+  return false;
+});

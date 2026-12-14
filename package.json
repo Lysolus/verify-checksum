@@ -1,0 +1,12 @@
+{
+  "name": "verify-checksum",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Rozszerzenie Chrome (MV3), które sprawdza sumę kontrolną pobranych plików.",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "zip": "cd src && zip -r ../verify-checksum.zip . -x '.*'"
+  },
+  "license": "MIT"
+}
