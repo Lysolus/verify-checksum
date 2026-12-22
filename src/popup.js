@@ -147,6 +147,17 @@ $('#clear-history').addEventListener('click', async () => {
   await chrome.storage.local.set({ history: [] });
 });
 
+// Site access can be withdrawn at any time (in Firefox: about:addons > Permissions).
+const SITE_ACCESS = { origins: ['<all_urls>'] };
+async function renderAccess() {
+  $('#no-access').hidden = await chrome.permissions.contains(SITE_ACCESS);
+}
+$('#grant-access').addEventListener('click', async () => {
+  await chrome.permissions.request(SITE_ACCESS);
+  renderAccess();
+});
+renderAccess();
+
 chrome.storage.onChanged.addListener(render);
 chrome.runtime.sendMessage({ type: 'clearBadge' });
 render();

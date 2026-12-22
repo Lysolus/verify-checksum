@@ -1,8 +1,9 @@
-// Service worker: watches finished downloads, hashes them and compares the
-// result with an expected checksum (entered by the user, found in a sidecar
-// file such as foo.iso.sha256 / SHA256SUMS, or found on the source page).
+// Background script (service worker in Chrome, event page in Firefox): watches
+// finished downloads, hashes them and compares the result with an expected
+// checksum (entered by the user, found in a sidecar file such as
+// foo.iso.sha256 / SHA256SUMS, or found on the source page).
 //
-// Chrome extensions cannot read files on disk by path, so the downloaded file
+// Browser extensions cannot read files on disk by path, so the downloaded file
 // is fetched again from its URL (from the HTTP cache when possible) and
 // hashed as a stream. The re-fetched size is compared with the size on disk.
 
@@ -34,6 +35,7 @@ import {
   sourceforgeSignatureUrls,
 } from './lib/sites.js';
 
+const IS_FIREFOX = chrome.runtime.getURL('').startsWith('moz-extension:');
 const HISTORY_LIMIT = 50;
 const DEFAULT_SETTINGS = { autoVerify: true, useSidecars: true, scanPage: true, notify: true, showOverlay: true, checkPgp: true };
 
@@ -56,7 +58,7 @@ function upsertEntry(entry) {
   return writeQueue;
 }
 
-// --- keep the service worker alive while hashing --------------------------
+// --- keep the background script alive while hashing --------------------------
 
 let busy = 0;
 let keepAliveTimer = null;
@@ -339,7 +341,7 @@ async function verifyDownload(item, overrideExpected = null) {
   const settings = await getSettings();
   const url = item.finalUrl || item.url;
   const filename = basename(item.filename) || basename(url);
-  // Chrome may save "app (1).iso" or use a Content-Disposition name, so look
+  // The browser may save "app (1).iso" or use a Content-Disposition name, so look
   // the expected hash up under the name on disk and under the URL's name.
   const names = [...new Set([filename, basename(url), basename(item.url)].filter(Boolean))];
   const entry = {
@@ -549,13 +551,15 @@ function notify(entry) {
   else if (entry.status === 'unverified' && !entry.pgp) message += `\n${entry.sha256}\nBrak oczekiwanej sumy — kliknij ikonę, aby porównać.`;
   else if (entry.note) message += `\n${entry.note}`;
   if (entry.pgp) message += `\nPGP: ${PGP_LABEL[entry.pgp.status]}`;
+  const important = entry.status === 'mismatch' || pgpAlarm(entry);
   chrome.notifications.create(`dl-${entry.id}`, {
     type: 'basic',
     iconUrl: 'icons/icon128.png',
     title: headline(entry)?.title || titles[entry.status] || 'Suma kontrolna',
     message,
-    priority: entry.status === 'mismatch' || pgpAlarm(entry) ? 2 : 0,
-    requireInteraction: entry.status === 'mismatch' || pgpAlarm(entry),
+    priority: important ? 2 : 0,
+    // Firefox rejects the whole notification when it sees this option.
+    ...(IS_FIREFOX ? {} : { requireInteraction: important }),
   });
 }
 
@@ -579,7 +583,7 @@ chrome.notifications.onClicked.addListener(() => {
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === 'reverify') {
     chrome.downloads.search({ id: msg.id }).then(([item]) => {
-      if (!item) return sendResponse({ ok: false, error: 'Pobranie nie istnieje już w historii Chrome' });
+      if (!item) return sendResponse({ ok: false, error: 'Pobranie nie istnieje już w historii przeglądarki' });
       verifyDownload(item, msg.expected || null).then(() => sendResponse({ ok: true }));
     });
     return true;
