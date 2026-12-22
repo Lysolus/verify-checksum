@@ -1,6 +1,6 @@
 # Verify Checksum
 
-Rozszerzenie Chrome (Manifest V3), które po każdym pobraniu liczy sumę kontrolną pliku i porównuje ją z oczekiwaną.
+Rozszerzenie do Chrome i Firefoksa (Manifest V3), które po każdym pobraniu liczy sumę kontrolną pliku i porównuje ją z oczekiwaną.
 
 ## Co robi
 
@@ -37,23 +37,40 @@ Na GitHubie i SourceForge klucz jest zapamiętywany dla konkretnego projektu, a 
 
 ## Ograniczenie, o którym warto wiedzieć
 
-Rozszerzenia Chrome nie mogą czytać plików z dysku po ścieżce. Dlatego po pobraniu plik jest **pobierany ponownie z tego samego adresu** (z pamięci podręcznej, jeśli się da) i to ten strumień jest haszowany. Rozszerzenie porównuje rozmiar z plikiem na dysku i ostrzega, gdy się różni. Dla linków jednorazowych, `blob:` i `data:` automatyczne sprawdzenie nie zadziała; wtedy użyj strony „Sprawdź plik z dysku”.
+Rozszerzenia przeglądarki nie mogą czytać plików z dysku po ścieżce. Dlatego po pobraniu plik jest **pobierany ponownie z tego samego adresu** (z pamięci podręcznej, jeśli się da) i to ten strumień jest haszowany. Rozszerzenie porównuje rozmiar z plikiem na dysku i ostrzega, gdy się różni. Dla linków jednorazowych, `blob:` i `data:` automatyczne sprawdzenie nie zadziała; wtedy użyj strony „Sprawdź plik z dysku”.
 
-## Instalacja (tryb deweloperski)
+## Instalacja w Chrome (tryb deweloperski)
 
 1. Otwórz `chrome://extensions` i włącz **Tryb dewelopera**.
 2. Kliknij **Załaduj rozpakowane** i wskaż katalog `src/`.
+
+## Instalacja w Firefoksie
+
+Wymagany jest Firefox 140 lub nowszy.
+
+**Na próbę (do zamknięcia przeglądarki):**
+
+1. Uruchom `npm run build`, powstanie katalog `dist/firefox/`.
+2. Otwórz `about:debugging#/runtime/this-firefox` i kliknij **Tymczasowo wczytaj dodatek…**.
+3. Wskaż `dist/firefox/manifest.json` (albo gotową paczkę zip).
+
+**Na stałe:** zwykły Firefox instaluje tylko dodatki podpisane przez Mozillę. Paczkę z `npm run zip:firefox` trzeba wgrać na [addons.mozilla.org](https://addons.mozilla.org/developers/), publicznie albo jako „unlisted” (tylko do własnego użytku).
+
+Różnice względem Chrome: tło działa jako event page zamiast service workera, a powiadomienie o niezgodnej sumie nie zostaje na ekranie do kliknięcia, bo Firefox nie obsługuje tej opcji.
 
 ## Rozwój
 
 ```sh
 npm test       # testy jednostkowe (Node 20+, bez zależności)
+npm run build  # dist/chrome i dist/firefox
 npm run zip    # paczka do Chrome Web Store
+npm run zip:firefox  # paczka do addons.mozilla.org
 ```
 
 Struktura:
 
-- `src/background.js`: service worker, obsługa pobrań, szukanie oczekiwanej sumy, powiadomienia
+- `scripts/build.mjs`: składa wersje na obie przeglądarki; manifest Firefoksa powstaje z `src/manifest.json`
+- `src/background.js`: skrypt tła, obsługa pobrań, szukanie oczekiwanej sumy, powiadomienia
 - `src/lib/sha256.js`: strumieniowy SHA-256
 - `src/lib/hasher.js`: haszowanie strumienia (SHA-256 + opcjonalnie SHA-1/384/512 przez WebCrypto)
 - `src/lib/checksums.js`: parsowanie plików z sumami, wyszukiwanie sum w tekście strony

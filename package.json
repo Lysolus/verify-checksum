@@ -2,11 +2,13 @@
   "name": "verify-checksum",
   "version": "0.1.0",
   "private": true,
-  "description": "Rozszerzenie Chrome (MV3), które sprawdza sumę kontrolną pobranych plików.",
+  "description": "Rozszerzenie Chrome i Firefox (MV3), które sprawdza sumę kontrolną pobranych plików.",
   "type": "module",
   "scripts": {
     "test": "node --test test/*.test.js",
-    "zip": "cd src && zip -r ../verify-checksum.zip . -x '.*'"
+    "build": "node scripts/build.mjs",
+    "zip": "cd src && zip -r ../verify-checksum.zip . -x '.*'",
+    "zip:firefox": "node scripts/build.mjs firefox && rm -f verify-checksum-firefox.zip && cd dist/firefox && zip -r ../../verify-checksum-firefox.zip . -x '.*'"
   },
   "license": "MIT"
 }
